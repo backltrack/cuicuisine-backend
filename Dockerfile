@@ -44,6 +44,10 @@ USER appuser
 # Copy the source code into the container.
 COPY . .
 
+# The RSA private key is usually chmod 600 on the host (owner only): give it to
+# appuser, otherwise the server cannot read it (PermissionError on /token).
+COPY --chown=appuser:appuser --chmod=400 src/private_key.pem src/private_key.pem
+
 # Expose the port that the application listens on.
 EXPOSE 8000
 

@@ -27,6 +27,7 @@ from os import path, mkdir, remove, listdir, rmdir, getenv
 from server.model import *
 from server.mongo import *
 from server.migration_functions import apply_migrations
+from server.recipe_import import import_recipe_from_url, RecipeImportError
 
 from server.debugLog import log
 
@@ -700,6 +701,25 @@ async def deleteFile(
     if len(listdir(folderPath)) == 0:
         rmdir(folderPath)
     return {'success': True}
+
+_IMPORT_ERROR_STATUS = {
+    'invalid_url': status.HTTP_400_BAD_REQUEST,
+    'fetch_failed': status.HTTP_502_BAD_GATEWAY,
+    'no_recipe': status.HTTP_422_UNPROCESSABLE_ENTITY,
+}
+
+@app.post("/import/recipe", status_code=status.HTTP_200_OK, response_model=dict)
+def import_recipe(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    """Fetch a recipe page (Marmiton, 750g...) and return its schema.org Recipe, normalized.
+    Sync def: the blocking HTTP fetch runs in FastAPI's thread pool."""
+    url = str(json_data.get('url', '')).strip()
+    try:
+        return import_recipe_from_url(url)
+    except RecipeImportError as e:
+        raise HTTPException(status_code=_IMPORT_ERROR_STATUS.get(e.code, status.HTTP_500_INTERNAL_SERVER_ERROR), detail=e.code)
 
 @app.get("/version", status_code=status.HTTP_200_OK)
 async def get_version():

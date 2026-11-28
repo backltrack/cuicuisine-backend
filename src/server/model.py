@@ -5,7 +5,7 @@ from typing import Annotated, Union
 from typing_extensions import Annotated
 from fastapi.param_functions import Form, Doc
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from pydantic_mongo import AbstractRepository, ObjectIdField
 from bson import ObjectId
 from datetime import datetime
@@ -69,9 +69,15 @@ class DbUser(User):
 
 class Ingredient(BaseModel):
     bookIngredientId: str
-    quantity: float
+    # no quantity ("salt", "pepper") is stored as 0, like the app does
+    quantity: float = 0
     unitOverride: str | None = None
     densityOverride: float | None = None
+
+    @field_validator('quantity', mode='before')
+    @classmethod
+    def _none_quantity_to_zero(cls, value):
+        return 0 if value is None else value
 
 class BookIngredient(BaseModel):
     id: str
