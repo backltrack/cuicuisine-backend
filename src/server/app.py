@@ -841,6 +841,138 @@ async def remove_shopping_list_user(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The owner cannot be removed")
     return leaveShoppingList(request.listId, request.userId)
 
+# MEAL PLANS (same sharing model as shopping lists: members can edit)
+
+def _get_meal_plan_or_raise(planId: str, userId, minimumAccess: int) -> MealPlan:
+    mealPlan = getMealPlanById(planId)
+    if not mealPlan:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
+    access = getSharedUserAccess(str(userId), mealPlan)
+    if access is None or access < minimumAccess:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
+    return mealPlan
+
+@app.get('/mealplans/list', response_model=list)
+async def get_meal_plans(
+    current_user: Annotated[User, Depends(get_current_active_user)]
+):
+    """Ids and last update of the user's meal plans (the app reconciles with it)."""
+    return [{'id': str(p.id), 'lastUpdate': p.lastUpdate} for p in getUserMealPlans(str(current_user.id))]
+
+@app.get('/mealplans/get/{id}', response_model=MealPlan|None)
+async def get_meal_plan(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    return _get_meal_plan_or_raise(id, current_user.id, AccessLevel.READ)
+
+@app.post('/mealplans/create', status_code=status.HTTP_201_CREATED, response_model=dict)
+async def create_meal_plan(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    request = CreateMealPlanRequest(**json_data)
+    ack, lastUpdate = addMealPlan(ObjectId(request.id), request.name, str(current_user.id), request.startDate, request.endDate)
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True, 'dateTime': lastUpdate}
+
+@app.post('/mealplans/update', status_code=status.HTTP_200_OK, response_model=dict)
+async def update_meal_plan(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    """Name and period."""
+    request = UpdateMealPlanRequest(**json_data)
+    _get_meal_plan_or_raise(request.id, current_user.id, AccessLevel.WRITE)
+    data = request.model_dump(exclude_none=True)
+    data.pop('id')
+    ack, lastUpdate = updateMealPlan(request.id, data)
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True, 'dateTime': lastUpdate}
+
+@app.delete('/mealplans/delete', status_code=status.HTTP_200_OK, response_model=dict)
+async def delete_meal_plan(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str = Body(...)
+):
+    _get_meal_plan_or_raise(id, current_user.id, AccessLevel.OWN)
+    if not deleteMealPlan(id):
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True}
+
+@app.post('/mealplans/meals/upsert', status_code=status.HTTP_200_OK, response_model=dict)
+async def upsert_meals(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    """Adds or replaces meals (with their dishes), one by one."""
+    request = MealsUpsertRequest(**json_data)
+    _get_meal_plan_or_raise(request.planId, current_user.id, AccessLevel.WRITE)
+    ack, lastUpdate = upsertMeals(request.planId, request.meals)
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True, 'dateTime': lastUpdate}
+
+@app.post('/mealplans/meals/delete', status_code=status.HTTP_200_OK, response_model=dict)
+async def delete_meals(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    request = MealsDeleteRequest(**json_data)
+    _get_meal_plan_or_raise(request.planId, current_user.id, AccessLevel.WRITE)
+    ack, lastUpdate = deleteMeals(request.planId, request.mealIds)
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True, 'dateTime': lastUpdate}
+
+@app.get('/mealplans/get_users/{id}', response_model=dict)
+async def get_meal_plan_usernames(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    mealPlan = _get_meal_plan_or_raise(id, current_user.id, AccessLevel.READ)
+    usernames = {}
+    for userId in mealPlan.users:
+        user = getUserById(userId)
+        if user:
+            usernames[userId] = user.name
+    return usernames
+
+@app.get('/mealplans/join/{id}', response_model=bool)
+async def join_meal_plan(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    mealPlan = getMealPlanById(id)
+    if not mealPlan:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meal plan not found")
+    if str(current_user.id) in mealPlan.users:
+        return True
+    return joinMealPlan(id, str(current_user.id))
+
+@app.get('/mealplans/leave/{id}', response_model=bool)
+async def leave_meal_plan(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    mealPlan = _get_meal_plan_or_raise(id, current_user.id, AccessLevel.READ)
+    if mealPlan.ownerId == str(current_user.id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The owner cannot leave the meal plan")
+    return leaveMealPlan(id, str(current_user.id))
+
+@app.post('/mealplans/remove_user', response_model=bool)
+async def remove_meal_plan_user(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    request = MealPlanRemoveUserRequest(**json_data)
+    mealPlan = _get_meal_plan_or_raise(request.planId, current_user.id, AccessLevel.OWN)
+    if request.userId == mealPlan.ownerId:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The owner cannot be removed")
+    return leaveMealPlan(request.planId, request.userId)
+
 _IMPORT_ERROR_STATUS = {
     'invalid_url': status.HTTP_400_BAD_REQUEST,
     'fetch_failed': status.HTTP_502_BAD_GATEWAY,

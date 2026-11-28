@@ -19,6 +19,7 @@ recipes_collection = RecipeRepository(db)
 changes_collection = ChangeRepository(db)
 recoveries_collection = RecoveryRepository(db)
 shopping_lists_collection = ShoppingListRepository(db)
+meal_plans_collection = MealPlanRepository(db)
 
 # CHANGES
 def addChange(changeId: str, objectType: str, operationType: int, objectId: str) -> bool:
@@ -50,6 +51,7 @@ def getChangesAfter(changeId: str, userId: str):
 
     userBookIds = getUserBooksId(userId)
     userShoppingListIds = getUserShoppingListIds(userId)
+    userMealPlanIds = getUserMealPlanIds(userId)
 
     for change in newChanges:
         print(change.model_dump_json())
@@ -67,6 +69,9 @@ def getChangesAfter(changeId: str, userId: str):
             # deleted lists have no members anymore: the app reconciles its lists
             # with /shopping/lists, this change only says "something changed"
             if change.objectId in userShoppingListIds:
+                newUserChanges.append(change.model_dump())
+        elif change.objectType == 'meal_plan':
+            if change.objectId in userMealPlanIds:
                 newUserChanges.append(change.model_dump())
 
     return True, newUserChanges
@@ -166,6 +171,11 @@ def deleteUser(id: str) -> bool:
                 shopping_lists_collection.delete_by_id(shoppingList.id)
             else:
                 leaveShoppingList(str(shoppingList.id), str(id))
+        for mealPlan in getUserMealPlans(id):
+            if len(mealPlan.users) <= 1:
+                meal_plans_collection.delete_by_id(mealPlan.id)
+            else:
+                leaveMealPlan(str(mealPlan.id), str(id))
         # delete user
         result = users_collection.delete_by_id(ObjectId(id))
         return result.acknowledged
@@ -324,26 +334,107 @@ def deleteRecipe(id: str):
         return False, None, None
 
 
+# SHARED DOCUMENTS (shopping lists, meal plans)
+# Documents with members (users + access) and a list of sub documents (items,
+# meals) edited one by one, so that members never conflict on the whole document.
+
+def _getUserShared(collection, userId: str) -> list:
+    return [d for d in collection.find_by({"users": str(userId)}) if d is not None]
+
+def _getSharedById(collection, model, id: str):
+    try:
+        document = collection.find_one_by_id(ObjectId(id))
+        return document if isinstance(document, model) else None
+    except Exception as e:
+        print(e)
+        return None
+
+def getSharedUserAccess(userId: str, document) -> int|None:
+    if str(userId) in document.users:
+        return document.access.get(str(userId), AccessLevel.READ)
+    return None
+
+def _updateShared(collection, id: str, filter_extra: dict, update: dict):
+    time_now = datetime.now(timezone.utc)
+    update.setdefault('$set', {})['lastUpdate'] = time_now
+    result = collection.get_collection().update_one(
+        filter={"_id": ObjectId(id), **filter_extra}, update=update)
+    return result, time_now
+
+def _upsertSubDocuments(collection, id: str, field: str, documents: list[BaseModel]):
+    """Replaces each sub document by id, or appends it: atomic per sub document,
+    the last write wins for the same one."""
+    try:
+        time_now = None
+        for document in documents:
+            data = document.model_dump()
+            result, time_now = _updateShared(collection, id, {f'{field}.id': data['id']}, {'$set': {f'{field}.$': data}})
+            if result.matched_count == 0:
+                result, time_now = _updateShared(collection, id, {}, {'$push': {field: data}})
+        return True, time_now or datetime.now(timezone.utc)
+    except Exception as e:
+        print(e)
+        return False, None
+
+def _deleteSubDocuments(collection, id: str, field: str, ids: list[str]):
+    try:
+        result, time_now = _updateShared(collection, id, {}, {'$pull': {field: {'id': {'$in': ids}}}})
+        return result.acknowledged, time_now
+    except Exception as e:
+        print(e)
+        return False, None
+
+def _setShared(collection, id: str, data: dict):
+    try:
+        result, time_now = _updateShared(collection, id, {}, {'$set': data})
+        return result.acknowledged, time_now
+    except Exception as e:
+        print(e)
+        return False, None
+
+def _joinShared(collection, id: str, userId: str):
+    """Members can edit: shopping and menus are done together."""
+    try:
+        _updateShared(collection, id, {}, {
+            '$addToSet': {'users': str(userId)},
+            '$set': {f'access.{userId}': AccessLevel.WRITE},
+        })
+        return True
+    except Exception as e:
+        print(e)
+        return False
+
+def _leaveShared(collection, id: str, userId: str):
+    try:
+        _updateShared(collection, id, {}, {
+            '$pull': {'users': str(userId)},
+            '$unset': {f'access.{userId}': ''},
+        })
+        return True
+    except Exception as e:
+        print(e)
+        return False
+
+def _deleteShared(collection, id: str):
+    try:
+        return collection.delete_by_id(ObjectId(id)).acknowledged
+    except Exception as e:
+        print(e)
+        return False
+
+
 # SHOPPING LISTS
 def getUserShoppingLists(userId: str) -> list[ShoppingList]:
-    lists = shopping_lists_collection.find_by({"users": str(userId)})
-    return [l for l in lists if l is not None]
+    return _getUserShared(shopping_lists_collection, userId)
 
 def getUserShoppingListIds(userId: str) -> list[str]:
     return [str(l.id) for l in getUserShoppingLists(userId)]
 
 def getShoppingListById(id: str) -> ShoppingList|None:
-    try:
-        shoppingList = shopping_lists_collection.find_one_by_id(ObjectId(id))
-        return shoppingList if isinstance(shoppingList, ShoppingList) else None
-    except Exception as e:
-        print(e)
-        return None
+    return _getSharedById(shopping_lists_collection, ShoppingList, id)
 
 def getShoppingListUserAccess(userId: str, shoppingList: ShoppingList) -> int|None:
-    if str(userId) in shoppingList.users:
-        return shoppingList.access.get(str(userId), AccessLevel.READ)
-    return None
+    return getSharedUserAccess(userId, shoppingList)
 
 def addShoppingList(id: ObjectId, name: str, ownerId: str, personal: bool = False):
     currentTime = datetime.now(timezone.utc)
@@ -369,70 +460,68 @@ def ensurePersonalShoppingList(userId: str) -> None:
     if shopping_lists_collection.find_one_by({"ownerId": str(userId), "personal": True}) is None:
         addShoppingList(ObjectId(), "", str(userId), personal=True)
 
-def _updateShoppingList(id: str, filter_extra: dict, update: dict):
-    time_now = datetime.now(timezone.utc)
-    update.setdefault('$set', {})['lastUpdate'] = time_now
-    result = shopping_lists_collection.get_collection().update_one(
-        filter={"_id": ObjectId(id), **filter_extra}, update=update)
-    return result, time_now
-
 def renameShoppingList(id: str, name: str):
-    try:
-        result, time_now = _updateShoppingList(id, {}, {'$set': {'name': name}})
-        return result.acknowledged, time_now
-    except Exception as e:
-        print(e)
-        return False, None
+    return _setShared(shopping_lists_collection, id, {'name': name})
 
 def upsertShoppingItems(id: str, items: list[ShoppingItem]):
-    """Item by item, atomically: concurrent edits of different items never conflict,
-    the last write wins for the same item."""
-    try:
-        time_now = None
-        for item in items:
-            data = item.model_dump()
-            result, time_now = _updateShoppingList(id, {'items.id': item.id}, {'$set': {'items.$': data}})
-            if result.matched_count == 0:
-                result, time_now = _updateShoppingList(id, {}, {'$push': {'items': data}})
-        return True, time_now or datetime.now(timezone.utc)
-    except Exception as e:
-        print(e)
-        return False, None
+    return _upsertSubDocuments(shopping_lists_collection, id, 'items', items)
 
 def deleteShoppingItems(id: str, itemIds: list[str]):
-    try:
-        result, time_now = _updateShoppingList(id, {}, {'$pull': {'items': {'id': {'$in': itemIds}}}})
-        return result.acknowledged, time_now
-    except Exception as e:
-        print(e)
-        return False, None
+    return _deleteSubDocuments(shopping_lists_collection, id, 'items', itemIds)
 
 def joinShoppingList(id: str, userId: str):
-    try:
-        _updateShoppingList(id, {}, {
-            '$addToSet': {'users': str(userId)},
-            '$set': {f'access.{userId}': AccessLevel.WRITE},
-        })
-        return True
-    except Exception as e:
-        print(e)
-        return False
+    return _joinShared(shopping_lists_collection, id, userId)
 
 def leaveShoppingList(id: str, userId: str):
-    try:
-        _updateShoppingList(id, {}, {
-            '$pull': {'users': str(userId)},
-            '$unset': {f'access.{userId}': ''},
-        })
-        return True
-    except Exception as e:
-        print(e)
-        return False
+    return _leaveShared(shopping_lists_collection, id, userId)
 
 def deleteShoppingList(id: str):
+    return _deleteShared(shopping_lists_collection, id)
+
+
+# MEAL PLANS
+def getUserMealPlans(userId: str) -> list[MealPlan]:
+    return _getUserShared(meal_plans_collection, userId)
+
+def getUserMealPlanIds(userId: str) -> list[str]:
+    return [str(p.id) for p in getUserMealPlans(userId)]
+
+def getMealPlanById(id: str) -> MealPlan|None:
+    return _getSharedById(meal_plans_collection, MealPlan, id)
+
+def addMealPlan(id: ObjectId, name: str, ownerId: str, startDate: str, endDate: str):
+    currentTime = datetime.now(timezone.utc)
     try:
-        result = shopping_lists_collection.delete_by_id(ObjectId(id))
-        return result.acknowledged
+        result = meal_plans_collection.save(MealPlan(
+            id=id,
+            name=name,
+            ownerId=str(ownerId),
+            startDate=startDate,
+            endDate=endDate,
+            users=[str(ownerId)],
+            access={str(ownerId): AccessLevel.OWN},
+            meals=[],
+            lastUpdate=currentTime
+        ))
+        return result.acknowledged, currentTime
     except Exception as e:
         print(e)
-        return False
+        return False, currentTime
+
+def updateMealPlan(id: str, data: dict):
+    return _setShared(meal_plans_collection, id, data)
+
+def upsertMeals(id: str, meals: list[PlannedMeal]):
+    return _upsertSubDocuments(meal_plans_collection, id, 'meals', meals)
+
+def deleteMeals(id: str, mealIds: list[str]):
+    return _deleteSubDocuments(meal_plans_collection, id, 'meals', mealIds)
+
+def joinMealPlan(id: str, userId: str):
+    return _joinShared(meal_plans_collection, id, userId)
+
+def leaveMealPlan(id: str, userId: str):
+    return _leaveShared(meal_plans_collection, id, userId)
+
+def deleteMealPlan(id: str):
+    return _deleteShared(meal_plans_collection, id)

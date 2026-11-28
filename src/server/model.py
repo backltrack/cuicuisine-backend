@@ -159,6 +159,32 @@ class ShoppingList(BaseModel):
     items: list[ShoppingItem] = []
     lastUpdate: datetime
 
+class PlannedDish(BaseModel):
+    id: str
+    recipeId: str
+    recipeName: str  # copy: shown even to members without access to the recipe
+    course: str = 'main'  # starter | main | dessert | other
+    customCourse: str = ''
+
+class PlannedMeal(BaseModel):
+    id: str
+    date: str  # YYYY-MM-DD
+    type: str = 'lunch'  # breakfast | lunch | snack | dinner | other
+    customLabel: str = ''
+    guests: int = 2
+    dishes: list[PlannedDish] = []
+
+class MealPlan(BaseModel):
+    id: ObjectIdField = None
+    name: str
+    ownerId: str
+    startDate: str  # YYYY-MM-DD
+    endDate: str
+    users: list[str] = []
+    access: dict[str, int] = {}
+    meals: list[PlannedMeal] = []
+    lastUpdate: datetime
+
 class Change(BaseModel):
     id: ObjectIdField = None
     changeId: str
@@ -203,6 +229,10 @@ class ShoppingListRepository(AbstractRepository[ShoppingList]):
     class Meta:
         collection_name = 'shopping_lists'
 
+class MealPlanRepository(AbstractRepository[MealPlan]):
+    class Meta:
+        collection_name = 'meal_plans'
+
 class MigrationRepository(AbstractRepository[Migration]):
     class Meta:
         collection_name = 'migrations'
@@ -236,6 +266,30 @@ class ShoppingItemsUpsertRequest(BaseModel):
 
 class ShoppingRemoveUserRequest(BaseModel):
     listId: str
+    userId: str
+
+class CreateMealPlanRequest(BaseModel):
+    id: str
+    name: str
+    startDate: str
+    endDate: str
+
+class UpdateMealPlanRequest(BaseModel):
+    id: str
+    name: str|None = None
+    startDate: str|None = None
+    endDate: str|None = None
+
+class MealsUpsertRequest(BaseModel):
+    planId: str
+    meals: list[PlannedMeal]
+
+class MealsDeleteRequest(BaseModel):
+    planId: str
+    mealIds: list[str]
+
+class MealPlanRemoveUserRequest(BaseModel):
+    planId: str
     userId: str
 
 class ShoppingItemsDeleteRequest(BaseModel):
