@@ -234,6 +234,10 @@ class ShoppingItemsUpsertRequest(BaseModel):
     listId: str
     items: list[ShoppingItem]
 
+class ShoppingRemoveUserRequest(BaseModel):
+    listId: str
+    userId: str
+
 class ShoppingItemsDeleteRequest(BaseModel):
     listId: str
     itemIds: list[str]

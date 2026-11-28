@@ -789,6 +789,58 @@ async def delete_shopping_items(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
     return {'success': True, 'dateTime': lastUpdate}
 
+@app.get('/shopping/get_users/{id}', response_model=dict)
+async def get_shopping_list_usernames(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    """Names of the list members, by user id."""
+    shoppingList = _get_shopping_list_or_raise(id, current_user.id, AccessLevel.READ)
+    usernames = {}
+    for userId in shoppingList.users:
+        user = getUserById(userId)
+        if user:
+            usernames[userId] = user.name
+    return usernames
+
+@app.get('/shopping/join/{id}', response_model=bool)
+async def join_shopping_list(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    """Joins a shared list (members can edit it). Personal lists cannot be joined."""
+    shoppingList = getShoppingListById(id)
+    if not shoppingList:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shopping list not found")
+    if shoppingList.personal:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The personal list cannot be shared")
+    if str(current_user.id) in shoppingList.users:
+        return True
+    return joinShoppingList(id, str(current_user.id))
+
+@app.get('/shopping/leave/{id}', response_model=bool)
+async def leave_shopping_list(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    """A member leaves a list. The owner deletes it instead."""
+    shoppingList = _get_shopping_list_or_raise(id, current_user.id, AccessLevel.READ)
+    if shoppingList.ownerId == str(current_user.id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The owner cannot leave the list")
+    return leaveShoppingList(id, str(current_user.id))
+
+@app.post('/shopping/remove_user', response_model=bool)
+async def remove_shopping_list_user(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    """The owner removes a member."""
+    request = ShoppingRemoveUserRequest(**json_data)
+    shoppingList = _get_shopping_list_or_raise(request.listId, current_user.id, AccessLevel.OWN)
+    if request.userId == shoppingList.ownerId:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The owner cannot be removed")
+    return leaveShoppingList(request.listId, request.userId)
+
 _IMPORT_ERROR_STATUS = {
     'invalid_url': status.HTTP_400_BAD_REQUEST,
     'fetch_failed': status.HTTP_502_BAD_GATEWAY,
