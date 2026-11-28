@@ -56,11 +56,19 @@ class TokenData(BaseModel):
     id: str | None = None
 
 
+class IngredientAisle(BaseModel):
+    """Aisle chosen by a user for an ingredient (name normalized by the app)."""
+    name: str
+    aisle: str
+
 class User(BaseModel):
     id: ObjectIdField = None
     name: str
     email: str
     favoriteRecipes: list[str] | None = []
+    # shopping list aisles, per user (None = app defaults)
+    aisles: list[str] | None = None
+    ingredientAisles: list[IngredientAisle] | None = None
     lastUpdate: datetime
 
 class DbUser(User):
@@ -126,6 +134,31 @@ class Recipe(BaseModel):
     creationDate: datetime
     lastUpdate: datetime
 
+class ShoppingSource(BaseModel):
+    """Recipe an item quantity comes from."""
+    recipeId: str
+    recipeName: str
+    quantity: float | None = None
+
+class ShoppingItem(BaseModel):
+    id: str
+    name: str
+    quantity: float | None = None
+    unit: str = 'none'
+    aisle: str = ''
+    checked: bool = False
+    sources: list[ShoppingSource] = []
+
+class ShoppingList(BaseModel):
+    id: ObjectIdField = None
+    name: str
+    ownerId: str
+    personal: bool = False  # the mandatory default list of its owner, never shared
+    users: list[str] = []
+    access: dict[str, int] = {}
+    items: list[ShoppingItem] = []
+    lastUpdate: datetime
+
 class Change(BaseModel):
     id: ObjectIdField = None
     changeId: str
@@ -166,6 +199,10 @@ class RecoveryRepository(AbstractRepository[Recovery]):
     class Meta:
         collection_name = 'recoveries'
 
+class ShoppingListRepository(AbstractRepository[ShoppingList]):
+    class Meta:
+        collection_name = 'shopping_lists'
+
 class MigrationRepository(AbstractRepository[Migration]):
     class Meta:
         collection_name = 'migrations'
@@ -175,7 +212,31 @@ class UpdateUserRequest(BaseModel, RequestBase):
     name: str|None = None
     email: str|None = None
     favoriteRecipes: list[str]|None = None
+    aisles: list[str]|None = None
+    ingredientAisles: list[IngredientAisle]|None = None
     requestDate: str|None = None
+
+    def dump(self, exclude_empty=True):
+        data = super().dump(exclude_empty)
+        if 'ingredientAisles' in data:
+            data['ingredientAisles'] = [a.model_dump() for a in data['ingredientAisles']]
+        return data
+
+class CreateShoppingListRequest(BaseModel):
+    id: str
+    name: str
+
+class UpdateShoppingListRequest(BaseModel):
+    id: str
+    name: str
+
+class ShoppingItemsUpsertRequest(BaseModel):
+    listId: str
+    items: list[ShoppingItem]
+
+class ShoppingItemsDeleteRequest(BaseModel):
+    listId: str
+    itemIds: list[str]
 
 class NewUserPasswordRequest(BaseModel, RequestBase):
     old_pwd: str

@@ -702,6 +702,93 @@ async def deleteFile(
         rmdir(folderPath)
     return {'success': True}
 
+# SHOPPING LISTS
+
+def _get_shopping_list_or_raise(listId: str, userId, minimumAccess: int) -> ShoppingList:
+    shoppingList = getShoppingListById(listId)
+    if not shoppingList:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shopping list not found")
+    access = getShoppingListUserAccess(str(userId), shoppingList)
+    if access is None or access < minimumAccess:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
+    return shoppingList
+
+@app.get('/shopping/lists', response_model=list)
+async def get_shopping_lists(
+    current_user: Annotated[User, Depends(get_current_active_user)]
+):
+    """Ids and last update of the user's lists (creates the personal list if needed).
+    The app reconciles its local lists with this: missing ones were deleted or left."""
+    ensurePersonalShoppingList(str(current_user.id))
+    return [{'id': str(l.id), 'lastUpdate': l.lastUpdate} for l in getUserShoppingLists(str(current_user.id))]
+
+@app.get('/shopping/get/{id}', response_model=ShoppingList|None)
+async def get_shopping_list(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    return _get_shopping_list_or_raise(id, current_user.id, AccessLevel.READ)
+
+@app.post('/shopping/create', status_code=status.HTTP_201_CREATED, response_model=dict)
+async def create_shopping_list(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    request = CreateShoppingListRequest(**json_data)
+    ack, lastUpdate = addShoppingList(ObjectId(request.id), request.name, str(current_user.id))
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True, 'dateTime': lastUpdate}
+
+@app.post('/shopping/update', status_code=status.HTTP_200_OK, response_model=dict)
+async def update_shopping_list(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    request = UpdateShoppingListRequest(**json_data)
+    _get_shopping_list_or_raise(request.id, current_user.id, AccessLevel.WRITE)
+    ack, lastUpdate = renameShoppingList(request.id, request.name)
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True, 'dateTime': lastUpdate}
+
+@app.delete('/shopping/delete', status_code=status.HTTP_200_OK, response_model=dict)
+async def delete_shopping_list(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str = Body(...)
+):
+    shoppingList = _get_shopping_list_or_raise(id, current_user.id, AccessLevel.OWN)
+    if shoppingList.personal:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The personal list cannot be deleted")
+    if not deleteShoppingList(id):
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True}
+
+@app.post('/shopping/items/upsert', status_code=status.HTTP_200_OK, response_model=dict)
+async def upsert_shopping_items(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    """Adds or replaces items, one by one (no whole-list conflict)."""
+    request = ShoppingItemsUpsertRequest(**json_data)
+    _get_shopping_list_or_raise(request.listId, current_user.id, AccessLevel.WRITE)
+    ack, lastUpdate = upsertShoppingItems(request.listId, request.items)
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True, 'dateTime': lastUpdate}
+
+@app.post('/shopping/items/delete', status_code=status.HTTP_200_OK, response_model=dict)
+async def delete_shopping_items(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    request = ShoppingItemsDeleteRequest(**json_data)
+    _get_shopping_list_or_raise(request.listId, current_user.id, AccessLevel.WRITE)
+    ack, lastUpdate = deleteShoppingItems(request.listId, request.itemIds)
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'success': True, 'dateTime': lastUpdate}
+
 _IMPORT_ERROR_STATUS = {
     'invalid_url': status.HTTP_400_BAD_REQUEST,
     'fetch_failed': status.HTTP_502_BAD_GATEWAY,

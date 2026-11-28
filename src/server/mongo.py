@@ -18,6 +18,7 @@ books_collection = BookRepository(db)
 recipes_collection = RecipeRepository(db)
 changes_collection = ChangeRepository(db)
 recoveries_collection = RecoveryRepository(db)
+shopping_lists_collection = ShoppingListRepository(db)
 
 # CHANGES
 def addChange(changeId: str, objectType: str, operationType: int, objectId: str) -> bool:
@@ -48,7 +49,8 @@ def getChangesAfter(changeId: str, userId: str):
     newChanges = changes_collection.find_by({'creationDate': {'$gt': lastChange.creationDate}})
 
     userBookIds = getUserBooksId(userId)
-    
+    userShoppingListIds = getUserShoppingListIds(userId)
+
     for change in newChanges:
         print(change.model_dump_json())
         if change.objectType == 'user':
@@ -60,6 +62,11 @@ def getChangesAfter(changeId: str, userId: str):
         elif change.objectType == 'recipe':
             book = getRecipeBook(change.objectId)
             if book and str(book.id) in userBookIds:
+                newUserChanges.append(change.model_dump())
+        elif change.objectType == 'shopping_list':
+            # deleted lists have no members anymore: the app reconciles its lists
+            # with /shopping/lists, this change only says "something changed"
+            if change.objectId in userShoppingListIds:
                 newUserChanges.append(change.model_dump())
 
     return True, newUserChanges
@@ -153,6 +160,12 @@ def deleteUser(id: str) -> bool:
         for book in books:
             if len(book.users) == 1:
                 deleteBook(book.id)
+        # shopping lists: delete those left without members
+        for shoppingList in getUserShoppingLists(id):
+            if len(shoppingList.users) <= 1 or shoppingList.personal:
+                shopping_lists_collection.delete_by_id(shoppingList.id)
+            else:
+                leaveShoppingList(str(shoppingList.id), str(id))
         # delete user
         result = users_collection.delete_by_id(ObjectId(id))
         return result.acknowledged
@@ -309,3 +322,117 @@ def deleteRecipe(id: str):
     except Exception as e:
         print(e)
         return False, None, None
+
+
+# SHOPPING LISTS
+def getUserShoppingLists(userId: str) -> list[ShoppingList]:
+    lists = shopping_lists_collection.find_by({"users": str(userId)})
+    return [l for l in lists if l is not None]
+
+def getUserShoppingListIds(userId: str) -> list[str]:
+    return [str(l.id) for l in getUserShoppingLists(userId)]
+
+def getShoppingListById(id: str) -> ShoppingList|None:
+    try:
+        shoppingList = shopping_lists_collection.find_one_by_id(ObjectId(id))
+        return shoppingList if isinstance(shoppingList, ShoppingList) else None
+    except Exception as e:
+        print(e)
+        return None
+
+def getShoppingListUserAccess(userId: str, shoppingList: ShoppingList) -> int|None:
+    if str(userId) in shoppingList.users:
+        return shoppingList.access.get(str(userId), AccessLevel.READ)
+    return None
+
+def addShoppingList(id: ObjectId, name: str, ownerId: str, personal: bool = False):
+    currentTime = datetime.now(timezone.utc)
+    try:
+        result = shopping_lists_collection.save(ShoppingList(
+            id=id,
+            name=name,
+            ownerId=str(ownerId),
+            personal=personal,
+            users=[str(ownerId)],
+            access={str(ownerId): AccessLevel.OWN},
+            items=[],
+            lastUpdate=currentTime
+        ))
+        return result.acknowledged, currentTime
+    except Exception as e:
+        print(e)
+        return False, currentTime
+
+def ensurePersonalShoppingList(userId: str) -> None:
+    """Every user has one personal list: created on first need, server side,
+    so that two offline devices cannot create two of them."""
+    if shopping_lists_collection.find_one_by({"ownerId": str(userId), "personal": True}) is None:
+        addShoppingList(ObjectId(), "", str(userId), personal=True)
+
+def _updateShoppingList(id: str, filter_extra: dict, update: dict):
+    time_now = datetime.now(timezone.utc)
+    update.setdefault('$set', {})['lastUpdate'] = time_now
+    result = shopping_lists_collection.get_collection().update_one(
+        filter={"_id": ObjectId(id), **filter_extra}, update=update)
+    return result, time_now
+
+def renameShoppingList(id: str, name: str):
+    try:
+        result, time_now = _updateShoppingList(id, {}, {'$set': {'name': name}})
+        return result.acknowledged, time_now
+    except Exception as e:
+        print(e)
+        return False, None
+
+def upsertShoppingItems(id: str, items: list[ShoppingItem]):
+    """Item by item, atomically: concurrent edits of different items never conflict,
+    the last write wins for the same item."""
+    try:
+        time_now = None
+        for item in items:
+            data = item.model_dump()
+            result, time_now = _updateShoppingList(id, {'items.id': item.id}, {'$set': {'items.$': data}})
+            if result.matched_count == 0:
+                result, time_now = _updateShoppingList(id, {}, {'$push': {'items': data}})
+        return True, time_now or datetime.now(timezone.utc)
+    except Exception as e:
+        print(e)
+        return False, None
+
+def deleteShoppingItems(id: str, itemIds: list[str]):
+    try:
+        result, time_now = _updateShoppingList(id, {}, {'$pull': {'items': {'id': {'$in': itemIds}}}})
+        return result.acknowledged, time_now
+    except Exception as e:
+        print(e)
+        return False, None
+
+def joinShoppingList(id: str, userId: str):
+    try:
+        _updateShoppingList(id, {}, {
+            '$addToSet': {'users': str(userId)},
+            '$set': {f'access.{userId}': AccessLevel.WRITE},
+        })
+        return True
+    except Exception as e:
+        print(e)
+        return False
+
+def leaveShoppingList(id: str, userId: str):
+    try:
+        _updateShoppingList(id, {}, {
+            '$pull': {'users': str(userId)},
+            '$unset': {f'access.{userId}': ''},
+        })
+        return True
+    except Exception as e:
+        print(e)
+        return False
+
+def deleteShoppingList(id: str):
+    try:
+        result = shopping_lists_collection.delete_by_id(ObjectId(id))
+        return result.acknowledged
+    except Exception as e:
+        print(e)
+        return False
