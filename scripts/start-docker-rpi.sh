@@ -24,7 +24,7 @@ storage="$root/storage"
 db="$root/db"
 logdirpath="$root/logs"
 mongovers="4.4.18"
-loglevel="DEBUG" #"INFO"
+loglevel="INFO" # DEBUG only for troubleshooting: more personal data in logs
 domain="mycuicuisine.duckdns.org"
 
 echo "STORAGE=$storage

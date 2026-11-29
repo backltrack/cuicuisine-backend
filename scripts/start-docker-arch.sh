@@ -15,7 +15,7 @@ storage="$root/storage"
 db="$root/db"
 logdirpath="$root/logs"
 mongovers="latest"
-loglevel="DEBUG"
+loglevel="INFO" # DEBUG only for troubleshooting: more personal data in logs
 domain="localhost"
 
 echo "STORAGE=$storage
