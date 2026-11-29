@@ -29,6 +29,9 @@ MAX_BACKUPS=15
 # Set to "<rclone-remote>:<path>" to upload each new archive to cloud storage.
 # Leave empty to keep backups local only.
 # Example: RCLONE_DEST="gdrive:cuicuisine-backups"
+# GDPR: the privacy policy says backups stay local, in France. Before setting
+# RCLONE_DEST, encrypt the archives (rclone "crypt" remote) and update the
+# privacy policy (app: privacy_recipients) and docs/RGPD.md.
 RCLONE_DEST=""
 # ─────────────────────────────────────────────────────────────────────────────
 

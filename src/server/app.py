@@ -5,7 +5,9 @@ from fastapi import FastAPI, status, Body, Depends, UploadFile, Request
 from contextlib import asynccontextmanager
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.exceptions import HTTPException
-from fastapi.responses import JSONResponse, FileResponse, RedirectResponse
+from fastapi.responses import JSONResponse, FileResponse, RedirectResponse, Response
+from fastapi.encoders import jsonable_encoder
+import io, json, zipfile
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -42,12 +44,12 @@ SECRET_KEY_ACCESS = getenv("SECRET_KEY_ACCESS")
 SECRET_KEY_REFRESH = getenv("SECRET_KEY_REFRESH")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_SECONDES = 3600
-REFRESH_TOKEN_EXPIRE_DAYS = 365
+REFRESH_TOKEN_EXPIRE_DAYS = 90  # GDPR / security: sessions expire after 90 days without use
 
 # Bump MINIMUM_APP_VERSION when shipping breaking API or model changes.
 # Bump API_VERSION on any breaking API change.
-MINIMUM_APP_VERSION = "1.0.1"
-API_VERSION = 1
+MINIMUM_APP_VERSION = "1.1.0"  # 1.1.0: registration requires the email verification code
+API_VERSION = 2
 
 # Lifespan: run migrations at startup using the recommended async context manager
 @asynccontextmanager
@@ -124,7 +126,7 @@ def validate_access_token(token: str):
     try:
         payload = jwt.decode(token, SECRET_KEY_ACCESS, algorithms=[ALGORITHM])
         id: str = payload.get("sub")
-        return id
+        return id, payload.get("iat")
     except JWTError:
         raise credentials_exception
 
@@ -138,7 +140,7 @@ def validate_refresh_token(token: str):
         payload = jwt.decode(token, SECRET_KEY_REFRESH, algorithms=[ALGORITHM])
         exp: datetime = datetime.fromtimestamp(payload.get("exp"))
         id: str = payload.get("sub")
-        return id, exp
+        return id, exp, payload.get("iat")
     except JWTError:
         raise credentials_exception
 
@@ -159,8 +161,18 @@ def randomword(length):
    letters = string.ascii_lowercase
    return ''.join(random.choice(letters) for i in range(length))
 
-def sendVerificationEmail():
-    pass
+def sendVerificationEmail(email: str) -> str:
+    '''Sends the code that proves the user owns the address; returns the code.'''
+    securityCode = randomword(6).upper()
+    GmailSender().send(
+        dest=email,
+        topic="Cuicuisine - email verification",
+        msg=f"Your Cuicuisine verification code: {securityCode}\n"
+            f"Votre code de vérification Cuicuisine : {securityCode}\n\n"
+            "Valid for 15 minutes. If you did not create an account, ignore this email.\n"
+            "Valable 15 minutes. Si vous n'avez pas créé de compte, ignorez cet email.",
+    )
+    return securityCode
 
 def sendResetEmail(email) -> str:
     '''function that send a password reset email to the user's email, and returns the security code.'''
@@ -173,22 +185,29 @@ def sendResetEmail(email) -> str:
     return securityCode
     
 
+def isTokenStillValid(user, issuedAt) -> bool:
+    """Tokens issued before the last password change are refused: changing the
+    password closes the other sessions (the app logs in again with the new one)."""
+    changedAt = getattr(user, 'passwordChangedAt', None)
+    if changedAt is None:
+        return True
+    if issuedAt is None:
+        return False
+    return int(issuedAt) >= int(changedAt.replace(tzinfo=changedAt.tzinfo or timezone.utc).timestamp())
+
 # Token gesture
 def create_access_token(data: dict | None = None):
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + timedelta(seconds=ACCESS_TOKEN_EXPIRE_SECONDES)
-    to_encode.update({"exp": expire})
-    log.debug(to_encode)
+    to_encode.update({"exp": expire, "iat": int(datetime.now(timezone.utc).timestamp())})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY_ACCESS, algorithm=ALGORITHM)
     return encoded_jwt, expire
 
 def create_refresh_token(data: dict | None = None):
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-    to_encode.update({"exp": expire})
-    log.debug(to_encode)
+    to_encode.update({"exp": expire, "iat": int(datetime.now(timezone.utc).timestamp())})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY_REFRESH, algorithm=ALGORITHM)
-    log.debug(encoded_jwt)
     return encoded_jwt, expire
 
 async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]):
@@ -198,11 +217,11 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]):
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        id = validate_access_token(token)
+        id, issuedAt = validate_access_token(token)
     except JWTError:
         raise credentials_exception
     user = getUserById(id=id)
-    if user is None:
+    if user is None or not isTokenStillValid(user, issuedAt):
         raise credentials_exception
     return user
 
@@ -265,6 +284,19 @@ async def login_for_access_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+@app.post("/register/send_code", response_model=dict)
+async def send_registration_code(json_data: dict = Body(...)):
+    """Step 1 of the registration: sends a code to the (RSA encrypted) email.
+    status: 'sent' | 'exists' | 'too_many'"""
+    email = decrypt_data(json_data.get('email', ''))
+    if getUserByEmail(email=email):
+        return {'status': 'exists'}
+    if not canSendVerificationCode(email):
+        return {'status': 'too_many'}
+    code = sendVerificationEmail(email)
+    addVerificationCode(email, code)
+    return {'status': 'sent'}
+
 @app.post("/register", response_model=Token)
 async def register_for_access_token(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()]
@@ -284,6 +316,15 @@ async def register_for_access_token(
             detail="Email already exists",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    # the email verification code travels in the OAuth2 "scope" field
+    code = form_data.scopes[0] if form_data.scopes else ''
+    if not code or not checkVerificationCode(email, code):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid verification code",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    removeVerificationCodes(email)
     try:
         pwd = decrypt_data(form_data.password)
         default_name = email.split('@')[0] if '@' in email else email
@@ -303,8 +344,9 @@ async def register_for_access_token(
 
 @app.post("/refresh_token", response_model=Token|None)
 async def refresh_access_token(form_data: Annotated[MyOAuth2RefreshRequestForm, Depends()]):
-    id, exp = validate_refresh_token(form_data.refresh_token)
-    if getUserById(id):
+    id, exp, issuedAt = validate_refresh_token(form_data.refresh_token)
+    user = getUserById(id)
+    if user and isTokenStillValid(user, issuedAt):
         access_token, access_token_expiration_time = create_access_token(data={"sub": id})
         return {"access_token": access_token, "refresh_token": form_data.refresh_token, "token_type": "bearer"} #, "expires_in": int(access_token_expiration_time.timestamp()), "refresh_token_expires_in": int(exp.timestamp())}
     return None
@@ -314,8 +356,6 @@ async def add_change(
     current_user: Annotated[User, Depends(get_current_active_user)],
     json_data: dict = Body(...)
 ):
-    log.debug(json_data)
-    log.debug(f"operation type: {json_data['operationType']}")
     if 'objectType' in json_data.keys() and 'objectId' in json_data.keys() and 'changeId' in json_data.keys() and 'operationType' in json_data.keys():
         return addChange(changeId=json_data['changeId'], objectType=json_data['objectType'], operationType=int(json_data['operationType']), objectId=json_data['objectId'])
     return False
@@ -432,6 +472,67 @@ async def delete_user_me(
     if not ack:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
     return {'success': True}
+
+def _imageExtension(file: str) -> str:
+    """Pictures are stored without extension: guess it from the first bytes."""
+    with open(file, 'rb') as f:
+        head = f.read(12)
+    if head.startswith(b'\xff\xd8'):
+        return '.jpg'
+    if head.startswith(b'\x89PNG'):
+        return '.png'
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return '.webp'
+    return ''
+
+@app.get('/users/me/export', status_code=status.HTTP_200_OK)
+async def export_my_data(
+    current_user: Annotated[User, Depends(get_current_active_user)]
+):
+    """GDPR access / portability: zip with donnees.json (everything about the
+    user) and the pictures of the recipes of their books."""
+    userId = str(current_user.id)
+    user = getUserById(userId)
+    books, pictures = [], []
+    for book in getUserBooks(userId):
+        recipes = []
+        for recipeId in book.recipeIds:
+            recipe = getRecipeById(recipeId)
+            if isinstance(recipe, Recipe):
+                recipes.append(jsonable_encoder(recipe))
+                pictures += [(recipeId, imageId) for imageId in recipe.pictures]
+        books.append({
+            'id': str(book.id),
+            'name': book.name,
+            'myAccess': AccessLevel(book.access.get(userId, AccessLevel.READ)).name.lower(),
+            'tags': jsonable_encoder(book.tags),
+            'bookIngredients': jsonable_encoder(book.bookIngredients),
+            'recipes': recipes,
+        })
+    data = {
+        'exportDate': datetime.now(timezone.utc).isoformat(),
+        'account': jsonable_encoder(user, exclude={'hashed_password', 'disabled', 'passwordChangedAt'}),
+        'books': books,
+        'shoppingLists': jsonable_encoder(getUserShoppingLists(userId)),
+        'mealPlans': jsonable_encoder(getUserMealPlans(userId)),
+        'accessRequestsSent': [
+            {'recipeName': r.recipeName, 'date': r.creationDate.isoformat()}
+            for r in access_requests_collection.find_by({'requesterId': userId}) if r is not None
+        ],
+    }
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('donnees.json', json.dumps(data, ensure_ascii=False, indent=2))
+        for recipeId, imageId in pictures:
+            file = path.join(STORAGE_DIR, recipeId, imageId)
+            if path.isfile(file):
+                archive.write(file, f'photos/{recipeId}/{imageId}{_imageExtension(file)}')
+    return Response(
+        content=buffer.getvalue(),
+        media_type='application/zip',
+        headers={'Content-Disposition': 'attachment; filename="cuicuisine-export.zip"'},
+    )
 
 @app.get('/users/me/fetchall', response_model=dict)
 async def fetch_all(
@@ -564,7 +665,6 @@ async def update_recipe(
     update = UpdateRecipeRequest(**json_data)
     data = update.dump()
     id = data.pop('id')
-    log.debug(data)
     requestDate = datetime.fromisoformat(data.pop('requestDate', None))
 
     access = getRecipeUserAccess(userId=current_user.id, recipeId=id)
@@ -1055,6 +1155,12 @@ def import_recipe(
         return import_recipe_from_url(url)
     except RecipeImportError as e:
         raise HTTPException(status_code=_IMPORT_ERROR_STATUS.get(e.code, status.HTTP_500_INTERNAL_SERVER_ERROR), detail=e.code)
+
+@app.get("/privacy", status_code=status.HTTP_200_OK)
+async def get_privacy_contact():
+    """Contact of the data controller shown in the app's privacy policy. No auth:
+    the policy is shown before registration."""
+    return {"contactEmail": getenv("GMAIL_ADDRESS", "")}
 
 @app.get("/version", status_code=status.HTTP_200_OK)
 async def get_version():

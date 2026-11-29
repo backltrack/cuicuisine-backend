@@ -10,6 +10,11 @@
 services:
   server:
     container_name: cuicuisine-server
+    logging: # GDPR: container logs (IP addresses) are rotated
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     build:
       context: .
     expose:
@@ -38,6 +43,11 @@ services:
   caddy:
     image: caddy:2-alpine
     container_name: cuicuisine-caddy
+    logging: # GDPR: container logs (IP addresses) are rotated
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: always
     depends_on:
       - server
@@ -55,6 +65,11 @@ services:
   server-database:
     image: mongo:${MONGOVERS}
     container_name: mongodb
+    logging: # GDPR: container logs (IP addresses) are rotated
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
     command: ["mongod", "--config", "/etc/mongodb.conf/mongodb.conf"]

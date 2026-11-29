@@ -74,6 +74,7 @@ class User(BaseModel):
 class DbUser(User):
     disabled: bool = False
     hashed_password: str
+    passwordChangedAt: datetime | None = None  # tokens issued before are refused
 
 class Ingredient(BaseModel):
     bookIngredientId: str
@@ -220,6 +221,18 @@ class Recovery(BaseModel):
     email: str
     code: str
     expiration_date: datetime
+
+class EmailVerification(BaseModel):
+    """Code sent to check an email address before creating an account."""
+    id: ObjectIdField = None
+    email: str
+    code: str
+    creationDate: datetime
+    expiration_date: datetime
+
+class EmailVerificationRepository(AbstractRepository[EmailVerification]):
+    class Meta:
+        collection_name = 'email_verifications'
 
 class Migration(BaseModel):
     id: ObjectIdField = None

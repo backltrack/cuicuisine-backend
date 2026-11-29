@@ -1,4 +1,5 @@
 import logging
+import logging.handlers
 from os import getenv
 from pathlib import Path
 from datetime import datetime as dt
@@ -7,7 +8,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 class DebugLog:
-    def __init__(self, log_dir='/app/logs', log_level=logging.DEBUG):
+    # GDPR: logs (with IP addresses in access logs) are kept LOG_RETENTION_DAYS days
+    LOG_RETENTION_DAYS = 30
+
+    def __init__(self, log_dir=getenv('LOGDIR', '/app/logs'), log_level=logging.DEBUG):
         self.fastapi_logger_error = logging.getLogger('uvicorn.error')
         self.fastapi_logger_error.setLevel(log_level)
         self.fastapi_logger_access = logging.getLogger('uvicorn.access')
@@ -20,11 +24,15 @@ class DebugLog:
         logDir = Path(log_dir)
         logDir.mkdir(parents=True, exist_ok=True)
 
-        # Create the log file
-        log_file = logDir.joinpath(f"cuicuisine_{dt.now().strftime('%Y%m%d')}.log")
-        
-        # Create a file handler
-        file_handler = logging.FileHandler(log_file)
+        # Old one-file-per-day logs (before the rotation): removed after the retention period
+        limit = dt.now().timestamp() - self.LOG_RETENTION_DAYS * 86400
+        for old in logDir.glob("cuicuisine_*.log"):
+            if old.stat().st_mtime < limit:
+                old.unlink(missing_ok=True)
+
+        # One file per day, the oldest are deleted after LOG_RETENTION_DAYS
+        file_handler = logging.handlers.TimedRotatingFileHandler(
+            logDir.joinpath("cuicuisine.log"), when='midnight', backupCount=self.LOG_RETENTION_DAYS, encoding='utf-8')
         file_handler.setLevel(log_level)
         
         # Create a console handler

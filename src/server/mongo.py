@@ -4,7 +4,8 @@ from server.model import *
 from datetime import datetime, timezone, timedelta
 from bson import ObjectId
 from dotenv import load_dotenv
-from os import getenv
+from os import getenv, path
+import shutil
 
 load_dotenv()
 
@@ -21,6 +22,7 @@ recoveries_collection = RecoveryRepository(db)
 shopping_lists_collection = ShoppingListRepository(db)
 meal_plans_collection = MealPlanRepository(db)
 access_requests_collection = AccessRequestRepository(db)
+email_verifications_collection = EmailVerificationRepository(db)
 
 # CHANGES
 def addChange(changeId: str, objectType: str, operationType: int, objectId: str) -> bool:
@@ -55,7 +57,6 @@ def getChangesAfter(changeId: str, userId: str):
     userMealPlanIds = getUserMealPlanIds(userId)
 
     for change in newChanges:
-        print(change.model_dump_json())
         if change.objectType == 'user':
             if change.objectId == userId:
                 newUserChanges.append(change.model_dump())
@@ -95,7 +96,12 @@ def getLastUserChangeId(userId: str) -> str|None:
                 return change.changeId
         
 # RECOVERIES
+def purgeExpiredRecoveries():
+    """GDPR: expired codes (they contain an email address) are not kept."""
+    recoveries_collection.get_collection().delete_many({'expiration_date': {'$lt': datetime.today()}})
+
 def addRecoveryRequest(email: str, code: str):
+    purgeExpiredRecoveries()
     result = recoveries_collection.save(Recovery(
         email=email,
         code=code,
@@ -141,7 +147,8 @@ def updateUser(id: str, data: dict):
         return None
 
 def updateUserPassword(id: str, password: str) -> bool:
-    result = updateUser(id, {"hashed_password": password})
+    # the date invalidates the tokens issued before (other sessions)
+    result = updateUser(id, {"hashed_password": password, "passwordChangedAt": datetime.now(timezone.utc)})
     return result and result[0]
 
 
@@ -158,27 +165,80 @@ def addUser(name: str, email: str, password: str) -> User:
     except Exception as e:
         print(e)
 
+def _nextOwner(users: list[str], access: dict, userId: str) -> str|None:
+    """Member who becomes owner when the owner leaves: none if another owner
+    remains, else the oldest remaining member (users are in join order)."""
+    others = [u for u in users if u != userId]
+    if not others or any(access.get(u) == AccessLevel.OWN for u in others):
+        return None
+    return others[0]
+
 def deleteUser(id: str) -> bool:
+    """GDPR erasure. Documents shared with other people are transferred to the
+    oldest remaining member when the user owned them, and deleted only when
+    nobody else is left. Comments are anonymized, every other trace is removed."""
+    userId = str(id)
+    changes = []  # (objectType, operationType, objectId) for the other members' apps
     try:
-        # get books
-        books = getUserBooks(id)
-        # search for books that only belong to this user
-        for book in books:
-            if len(book.users) == 1:
-                deleteBook(book.id)
-        # shopping lists: delete those left without members
-        for shoppingList in getUserShoppingLists(id):
-            if len(shoppingList.users) <= 1 or shoppingList.personal:
-                shopping_lists_collection.delete_by_id(shoppingList.id)
-            else:
-                leaveShoppingList(str(shoppingList.id), str(id))
-        for mealPlan in getUserMealPlans(id):
-            if len(mealPlan.users) <= 1:
-                meal_plans_collection.delete_by_id(mealPlan.id)
-            else:
-                leaveMealPlan(str(mealPlan.id), str(id))
-        # delete user
-        result = users_collection.delete_by_id(ObjectId(id))
+        user = getUserById(userId)
+
+        # books
+        deletedBookIds = []
+        for book in getUserBooks(userId):
+            bookId = str(book.id)
+            if len([u for u in book.users if u != userId]) == 0:
+                deleteBook(bookId)
+                deletedBookIds.append(bookId)
+                changes.append(('book', OperationType.DELETE, bookId))
+                continue
+            update = {'$pull': {'users': userId}, '$unset': {f'access.{userId}': ''}}
+            newOwner = _nextOwner(book.users, book.access, userId) if book.access.get(userId) == AccessLevel.OWN else None
+            if newOwner:
+                update['$set'] = {f'access.{newOwner}': AccessLevel.OWN}
+            updateBook(bookId, update)
+            changes.append(('book', OperationType.UPDATE, bookId))
+            # comments written in the recipes of this book: anonymized
+            for recipeId in book.recipeIds:
+                result = recipes_collection.get_collection().update_one(
+                    {'_id': ObjectId(recipeId), 'comments.userId': userId},
+                    {'$set': {'comments.$[c].userId': '', 'comments.$[c].initials': '?',
+                              'lastUpdate': datetime.now(timezone.utc)}},
+                    array_filters=[{'c.userId': userId}],
+                )
+                if result.modified_count:
+                    changes.append(('recipe', OperationType.UPDATE, recipeId))
+
+        # shopping lists and meal plans
+        for collection, getter, objectType in (
+            (shopping_lists_collection, getUserShoppingLists, 'shopping_list'),
+            (meal_plans_collection, getUserMealPlans, 'meal_plan'),
+        ):
+            for document in getter(userId):
+                documentId = str(document.id)
+                others = [u for u in document.users if u != userId]
+                if getattr(document, 'personal', False) or not others:
+                    _deleteShared(collection, documentId)
+                    changes.append((objectType, OperationType.DELETE, documentId))
+                    continue
+                _leaveShared(collection, documentId, userId)
+                if document.ownerId == userId:
+                    newOwner = others[0]
+                    _updateShared(collection, documentId, {}, {'$set': {'ownerId': newOwner, f'access.{newOwner}': AccessLevel.OWN}})
+                changes.append((objectType, OperationType.UPDATE, documentId))
+
+        # requests made by the user, or about deleted books
+        access_requests_collection.get_collection().delete_many(
+            {'$or': [{'requesterId': userId}, {'bookId': {'$in': deletedBookIds}}]})
+        # password recovery codes (they contain the email)
+        if user:
+            recoveries_collection.get_collection().delete_many({'email': user.email})
+        # change log entries about the user
+        changes_collection.get_collection().delete_many({'objectType': 'user', 'objectId': userId})
+
+        result = users_collection.delete_by_id(ObjectId(userId))
+
+        for objectType, operationType, objectId in changes:
+            addChange(changeId=str(ObjectId()), objectType=objectType, operationType=operationType, objectId=objectId)
         return result.acknowledged
     except Exception as e:
         print(e)
@@ -254,6 +314,13 @@ def joinBook(bookId: str, userId: str):
         print(e)
         return False
 
+# recipe pictures are stored in storage/<recipeId>/<imageId> (see /image/upload)
+STORAGE_DIR = 'storage'
+
+def removeRecipeImages(recipeId: str):
+    """Deletes the picture files of a recipe (the documents only reference them)."""
+    shutil.rmtree(path.join(STORAGE_DIR, str(recipeId)), ignore_errors=True)
+
 def deleteBook(id: str):
     try:
         book = getBookById(id)
@@ -261,6 +328,7 @@ def deleteBook(id: str):
             recipe = getRecipeById(recipeId)
             if (isinstance(recipe, Recipe)):
                 recipes_collection.delete_by_id(ObjectId(recipeId))
+            removeRecipeImages(recipeId)
         result = books_collection.delete_by_id(ObjectId(id))
         return result.acknowledged
 
@@ -327,6 +395,7 @@ def deleteRecipe(id: str):
         if book:
             _, book_last_update = updateBookPull(book.id, {'recipeIds': id})
         result = recipes_collection.delete_by_id(ObjectId(id))
+        removeRecipeImages(id)
         print("Recipe deleted:", result.acknowledged)
         return result.acknowledged, book_id, book_last_update
 
@@ -565,4 +634,33 @@ def deleteAccessRequest(id: str) -> bool:
 
 def getOwnedBookIds(userId: str) -> list[str]:
     return [str(b.id) for b in getUserBooks(userId) if b.access.get(str(userId)) == AccessLevel.OWN]
+
+
+# EMAIL VERIFICATION (registration)
+VERIFICATION_VALIDITY = timedelta(minutes=15)
+
+def canSendVerificationCode(email: str) -> bool:
+    """Anti-abuse: 1 code per minute and 5 per hour for an address."""
+    now = datetime.now(timezone.utc)
+    collection = email_verifications_collection.get_collection()
+    if collection.count_documents({'email': email, 'creationDate': {'$gt': now - timedelta(minutes=1)}}) > 0:
+        return False
+    return collection.count_documents({'email': email, 'creationDate': {'$gt': now - timedelta(hours=1)}}) < 5
+
+def addVerificationCode(email: str, code: str) -> bool:
+    now = datetime.now(timezone.utc)
+    # GDPR: expired codes are not kept (but the last hour is kept for the anti-abuse count)
+    email_verifications_collection.get_collection().delete_many({'creationDate': {'$lt': now - timedelta(hours=1)}})
+    result = email_verifications_collection.save(EmailVerification(
+        email=email, code=code, creationDate=now, expiration_date=now + VERIFICATION_VALIDITY))
+    return result.acknowledged
+
+def checkVerificationCode(email: str, code: str) -> bool:
+    now = datetime.now(timezone.utc)
+    found = email_verifications_collection.get_collection().find_one(
+        {'email': email, 'code': code.strip().upper(), 'expiration_date': {'$gt': now}})
+    return found is not None
+
+def removeVerificationCodes(email: str):
+    email_verifications_collection.get_collection().delete_many({'email': email})
 
