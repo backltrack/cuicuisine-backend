@@ -20,6 +20,7 @@ changes_collection = ChangeRepository(db)
 recoveries_collection = RecoveryRepository(db)
 shopping_lists_collection = ShoppingListRepository(db)
 meal_plans_collection = MealPlanRepository(db)
+access_requests_collection = AccessRequestRepository(db)
 
 # CHANGES
 def addChange(changeId: str, objectType: str, operationType: int, objectId: str) -> bool:
@@ -525,3 +526,43 @@ def leaveMealPlan(id: str, userId: str):
 
 def deleteMealPlan(id: str):
     return _deleteShared(meal_plans_collection, id)
+
+
+# ACCESS REQUESTS (read access to a book, asked from a shared menu)
+def addAccessRequest(bookId: str, requesterId: str, requesterName: str, recipeName: str) -> bool:
+    """One pending request per (book, requester): a new one replaces the previous."""
+    try:
+        access_requests_collection.get_collection().delete_many({'bookId': bookId, 'requesterId': requesterId})
+        result = access_requests_collection.save(AccessRequest(
+            bookId=bookId,
+            requesterId=requesterId,
+            requesterName=requesterName,
+            recipeName=recipeName,
+            creationDate=datetime.now(timezone.utc),
+        ))
+        return result.acknowledged
+    except Exception as e:
+        print(e)
+        return False
+
+def getAccessRequests(bookId: str) -> list[AccessRequest]:
+    return [r for r in access_requests_collection.find_by({'bookId': bookId}) if r is not None]
+
+def getAccessRequestById(id: str) -> AccessRequest|None:
+    try:
+        request = access_requests_collection.find_one_by_id(ObjectId(id))
+        return request if isinstance(request, AccessRequest) else None
+    except Exception as e:
+        print(e)
+        return None
+
+def deleteAccessRequest(id: str) -> bool:
+    try:
+        return access_requests_collection.delete_by_id(ObjectId(id)).acknowledged
+    except Exception as e:
+        print(e)
+        return False
+
+def getOwnedBookIds(userId: str) -> list[str]:
+    return [str(b.id) for b in getUserBooks(userId) if b.access.get(str(userId)) == AccessLevel.OWN]
+

@@ -973,6 +973,70 @@ async def remove_meal_plan_user(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The owner cannot be removed")
     return leaveMealPlan(request.planId, request.userId)
 
+# ACCESS REQUESTS: a menu member asks for read access to the book of a dish.
+# The requester never learns the book name nor its owners; only owners answer.
+
+@app.post('/books/request_access', response_model=dict)
+async def request_book_access(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    request = RecipeAccessRequest(**json_data)
+    # only for a recipe of a menu the user belongs to: no probing of random recipes
+    mealPlan = _get_meal_plan_or_raise(request.mealPlanId, current_user.id, AccessLevel.READ)
+    dish = next((d for m in mealPlan.meals for d in m.dishes if d.recipeId == request.recipeId), None)
+    if dish is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipe not in this menu")
+    book = getRecipeBook(request.recipeId)
+    if not book:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipe not found")
+    if str(current_user.id) in book.users:
+        return {'status': 'already_member'}
+    if not addAccessRequest(str(book.id), str(current_user.id), current_user.name, dish.recipeName):
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'status': 'sent'}
+
+@app.get('/books/access_requests_count', response_model=dict)
+async def get_access_requests_count(
+    current_user: Annotated[User, Depends(get_current_active_user)]
+):
+    """Pending requests per owned book: {bookId: count} (books without request omitted)."""
+    counts = {}
+    for bookId in getOwnedBookIds(str(current_user.id)):
+        n = len(getAccessRequests(bookId))
+        if n > 0:
+            counts[bookId] = n
+    return counts
+
+@app.get('/books/access_requests/{id}', response_model=list)
+async def get_book_access_requests(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    id: str
+):
+    book = getBookById(id)
+    if not book or book.access.get(str(current_user.id)) != AccessLevel.OWN:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
+    return [{'id': str(r.id), 'requesterName': r.requesterName, 'recipeName': r.recipeName,
+             'creationDate': r.creationDate} for r in getAccessRequests(id)]
+
+@app.post('/books/access_requests/answer', response_model=bool)
+async def answer_access_request(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    """Accept (read access) or decline; the request is removed either way."""
+    answer = AnswerAccessRequest(**json_data)
+    request = getAccessRequestById(answer.requestId)
+    if not request:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
+    book = getBookById(request.bookId)
+    if not book or book.access.get(str(current_user.id)) != AccessLevel.OWN:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
+    if answer.accept and request.requesterId not in book.users:
+        joinBook(request.bookId, request.requesterId)  # read access
+        addChange(changeId=str(ObjectId()), objectType='book', operationType=OperationType.UPDATE, objectId=request.bookId)
+    return deleteAccessRequest(answer.requestId)
+
 _IMPORT_ERROR_STATUS = {
     'invalid_url': status.HTTP_400_BAD_REQUEST,
     'fetch_failed': status.HTTP_502_BAD_GATEWAY,

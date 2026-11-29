@@ -185,6 +185,28 @@ class MealPlan(BaseModel):
     meals: list[PlannedMeal] = []
     lastUpdate: datetime
 
+class AccessRequest(BaseModel):
+    """A user asks the owners of a book for read access (a recipe of a shared
+    menu belongs to a book they cannot see)."""
+    id: ObjectIdField = None
+    bookId: str
+    requesterId: str
+    requesterName: str
+    recipeName: str  # the dish that triggered the request, shown to the owner
+    creationDate: datetime
+
+class AccessRequestRepository(AbstractRepository[AccessRequest]):
+    class Meta:
+        collection_name = 'access_requests'
+
+class RecipeAccessRequest(BaseModel):
+    recipeId: str
+    mealPlanId: str
+
+class AnswerAccessRequest(BaseModel):
+    requestId: str
+    accept: bool
+
 class Change(BaseModel):
     id: ObjectIdField = None
     changeId: str
