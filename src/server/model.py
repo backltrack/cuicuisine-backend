@@ -208,6 +208,36 @@ class AnswerAccessRequest(BaseModel):
     requestId: str
     accept: bool
 
+class CellarWine(BaseModel):
+    """A wine in stock, imported read-only from the PLOC app (Vins.csv + Caves.csv)."""
+    id: str  # PLOC IdVin
+    name: str
+    vintage: str = ''
+    color: str = ''  # Rouge, Blanc, Rosé, Effervescent, Liquoreux, Muté, Orange
+    stock: int = 0
+    country: str = ''
+    region: str = ''
+    appellation: str = ''
+    grapes: list[str] = []
+    apogeeFrom: int | None = None
+    apogeeTo: int | None = None
+    servingTemperature: str = ''
+    locations: list[str] = []  # "<cellar> · <row>/<column>"
+
+class Cellar(BaseModel):
+    """Private wine cellar of a user: replaced as a whole by each import."""
+    id: ObjectIdField = None
+    userId: str
+    importDate: datetime
+    wines: list[CellarWine] = []
+
+class CellarRepository(AbstractRepository[Cellar]):
+    class Meta:
+        collection_name = 'cellars'
+
+class CellarImportRequest(BaseModel):
+    wines: list[CellarWine]
+
 class Change(BaseModel):
     id: ObjectIdField = None
     changeId: str

@@ -515,6 +515,7 @@ async def export_my_data(
         'books': books,
         'shoppingLists': jsonable_encoder(getUserShoppingLists(userId)),
         'mealPlans': jsonable_encoder(getUserMealPlans(userId)),
+        'wineCellar': jsonable_encoder(getCellar(userId), exclude={'id', 'userId'}),
         'accessRequestsSent': [
             {'recipeName': r.recipeName, 'date': r.creationDate.isoformat()}
             for r in access_requests_collection.find_by({'requesterId': userId}) if r is not None
@@ -533,6 +534,43 @@ async def export_my_data(
         media_type='application/zip',
         headers={'Content-Disposition': 'attachment; filename="cuicuisine-export.zip"'},
     )
+
+# WINE CELLAR: private, read-only copy of the user's PLOC cellar (wines in stock)
+
+@app.get('/cellar', response_model=dict)
+async def get_cellar(
+    current_user: Annotated[User, Depends(get_current_active_user)]
+):
+    cellar = getCellar(str(current_user.id))
+    if not cellar:
+        return {'importDate': None, 'wines': []}
+    return {'importDate': cellar.importDate, 'wines': jsonable_encoder(cellar.wines)}
+
+@app.get('/cellar/info', response_model=dict)
+async def get_cellar_info(
+    current_user: Annotated[User, Depends(get_current_active_user)]
+):
+    """Import date only: the app fetches the cellar when it changed."""
+    cellar = getCellar(str(current_user.id))
+    return {'importDate': cellar.importDate if cellar else None}
+
+@app.post('/cellar/import', status_code=status.HTTP_200_OK, response_model=dict)
+async def import_cellar(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    json_data: dict = Body(...)
+):
+    request = CellarImportRequest(**json_data)
+    wines = [w for w in request.wines if w.stock > 0]  # only what is in stock
+    ack, importDate = replaceCellar(str(current_user.id), wines)
+    if not ack:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
+    return {'importDate': importDate, 'count': len(wines)}
+
+@app.delete('/cellar', status_code=status.HTTP_200_OK, response_model=bool)
+async def delete_cellar(
+    current_user: Annotated[User, Depends(get_current_active_user)]
+):
+    return deleteCellar(str(current_user.id))
 
 @app.get('/users/me/fetchall', response_model=dict)
 async def fetch_all(
