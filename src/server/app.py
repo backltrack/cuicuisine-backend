@@ -7,7 +7,7 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse, FileResponse, RedirectResponse, Response
 from fastapi.encoders import jsonable_encoder
-import json, os, tempfile, zipfile
+import json, os, re, tempfile, zipfile
 from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -1212,27 +1212,52 @@ async def get_privacy_contact():
     the policy is shown before registration."""
     return {"contactEmail": getenv("GMAIL_ADDRESS", "")}
 
+# APK published by the app build script: cuicuisine-<version>-<build>.apk, build =
+# yymmddHH. Older builds: cuicuisine-<yymmdd>.apk (no version).
+_APK_NAME = re.compile(r'^cuicuisine-(?:(\d+\.\d+\.\d+)-)?(\d+)\.apk$')
+
+def _latestApk() -> dict | None:
+    """The most recent APK of downloads/: file name, app version and build number."""
+    if not path.isdir("downloads/"):
+        return None
+    best = None
+    for file in listdir("downloads/"):
+        match = _APK_NAME.match(file)
+        if not match:
+            continue
+        version, build = match.group(1), int(match.group(2))
+        if version is None:
+            build *= 100  # yymmdd -> yymmddHH
+        if best is None or build > best['build']:
+            best = {'file': file, 'version': version, 'build': build}
+    return best
+
 @app.get("/version", status_code=status.HTTP_200_OK)
 async def get_version():
-    """Return the minimum compatible app version and current API version. No auth required."""
-    return {"minimum_app_version": MINIMUM_APP_VERSION, "api_version": API_VERSION}
+    """Minimum compatible app version, current API version and latest published
+    app (version + build number of the APK, None when unknown). No auth required."""
+    latest = _latestApk()
+    return {
+        "minimum_app_version": MINIMUM_APP_VERSION,
+        "api_version": API_VERSION,
+        "latest_app_version": latest['version'] if latest else None,
+        "latest_app_build": latest['build'] if latest else None,
+    }
 
 @app.get("/apk/get_latest", status_code=status.HTTP_200_OK, response_model=str|None)
 async def get_latest():
     """Get the latest APK version"""
-    for file in reversed(listdir("downloads/")):
-        if file.endswith(".apk"):
-            return "/downloads/" + file
-    return None
+    latest = _latestApk()
+    return "/downloads/" + latest['file'] if latest else None
 
 @app.get("/apk/download", status_code=status.HTTP_200_OK)
 async def download_latest_apk():
     """Download the latest APK with correct headers so browsers trigger a file download"""
-    for file in reversed(listdir("downloads/")):
-        if file.endswith(".apk"):
-            return FileResponse(
-                path=f"downloads/{file}",
-                media_type="application/vnd.android.package-archive",
-                filename=file,
-            )
-    raise HTTPException(status_code=404, detail="APK not found")
+    latest = _latestApk()
+    if latest is None:
+        raise HTTPException(status_code=404, detail="APK not found")
+    return FileResponse(
+        path=f"downloads/{latest['file']}",
+        media_type="application/vnd.android.package-archive",
+        filename=latest['file'],
+    )
