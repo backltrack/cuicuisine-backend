@@ -23,6 +23,7 @@ shopping_lists_collection = ShoppingListRepository(db)
 meal_plans_collection = MealPlanRepository(db)
 access_requests_collection = AccessRequestRepository(db)
 email_verifications_collection = EmailVerificationRepository(db)
+cellars_collection = CellarRepository(db)
 
 # CHANGES
 def addChange(changeId: str, objectType: str, operationType: int, objectId: str) -> bool:
@@ -229,6 +230,8 @@ def deleteUser(id: str) -> bool:
         # requests made by the user, or about deleted books
         access_requests_collection.get_collection().delete_many(
             {'$or': [{'requesterId': userId}, {'bookId': {'$in': deletedBookIds}}]})
+        # wine cellar (private)
+        cellars_collection.get_collection().delete_many({'userId': userId})
         # password recovery codes (they contain the email)
         if user:
             recoveries_collection.get_collection().delete_many({'email': user.email})
@@ -663,4 +666,21 @@ def checkVerificationCode(email: str, code: str) -> bool:
 
 def removeVerificationCodes(email: str):
     email_verifications_collection.get_collection().delete_many({'email': email})
+
+
+# WINE CELLAR (read-only copy of the user's PLOC cellar)
+def getCellar(userId: str) -> Cellar|None:
+    cellar = cellars_collection.find_one_by({'userId': str(userId)})
+    return cellar if isinstance(cellar, Cellar) else None
+
+def replaceCellar(userId: str, wines: list[CellarWine]):
+    """Each import replaces the previous cellar: PLOC stays the source."""
+    now = datetime.now(timezone.utc)
+    collection = cellars_collection.get_collection()
+    collection.delete_many({'userId': str(userId)})
+    result = cellars_collection.save(Cellar(userId=str(userId), importDate=now, wines=wines))
+    return result.acknowledged, now
+
+def deleteCellar(userId: str) -> bool:
+    return cellars_collection.get_collection().delete_many({'userId': str(userId)}).acknowledged
 
