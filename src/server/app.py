@@ -7,7 +7,8 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse, FileResponse, RedirectResponse, Response
 from fastapi.encoders import jsonable_encoder
-import io, json, zipfile
+import json, os, tempfile, zipfile
+from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -486,11 +487,15 @@ def _imageExtension(file: str) -> str:
     return ''
 
 @app.get('/users/me/export', status_code=status.HTTP_200_OK)
-async def export_my_data(
+def export_my_data(
     current_user: Annotated[User, Depends(get_current_active_user)]
 ):
     """GDPR access / portability: zip with donnees.json (everything about the
-    user) and the pictures of the recipes of their books."""
+    user) and the pictures of the recipes of their books.
+
+    Sync route (run in the thread pool: zipping hundreds of MB must not block
+    the other requests); the zip is written to a temporary file, not to
+    memory, and deleted once sent."""
     userId = str(current_user.id)
     user = getUserById(userId)
     books, pictures = [], []
@@ -522,17 +527,24 @@ async def export_my_data(
         ],
     }
 
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr('donnees.json', json.dumps(data, ensure_ascii=False, indent=2))
-        for recipeId, imageId in pictures:
-            file = path.join(STORAGE_DIR, recipeId, imageId)
-            if path.isfile(file):
-                archive.write(file, f'photos/{recipeId}/{imageId}{_imageExtension(file)}')
-    return Response(
-        content=buffer.getvalue(),
+    fd, zipPath = tempfile.mkstemp(suffix='.zip')
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(zipPath, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('donnees.json', json.dumps(data, ensure_ascii=False, indent=2))
+            for recipeId, imageId in pictures:
+                file = path.join(STORAGE_DIR, recipeId, imageId)
+                if path.isfile(file):
+                    # pictures are already compressed: store them as they are (much faster)
+                    archive.write(file, f'photos/{recipeId}/{imageId}{_imageExtension(file)}', compress_type=zipfile.ZIP_STORED)
+    except Exception:
+        remove(zipPath)
+        raise
+    return FileResponse(
+        zipPath,
         media_type='application/zip',
-        headers={'Content-Disposition': 'attachment; filename="cuicuisine-export.zip"'},
+        filename='cuicuisine-export.zip',
+        background=BackgroundTask(remove, zipPath),
     )
 
 # WINE CELLAR: private, read-only copy of the user's PLOC cellar (wines in stock)
