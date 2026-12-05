@@ -1123,8 +1123,10 @@ async def remove_meal_plan_user(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The owner cannot be removed")
     return leaveMealPlan(request.planId, request.userId)
 
-# ACCESS REQUESTS: a menu member asks for read access to the book of a dish.
-# The requester never learns the book name nor its owners; only owners answer.
+# ACCESS REQUESTS: a menu member asks for read access to the book of a dish, or
+# the reader of a recipe for the book of a recipe linked to one of its
+# ingredients. The requester never learns the book name nor its owners; only
+# owners answer.
 
 @app.post('/books/request_access', response_model=dict)
 async def request_book_access(
@@ -1132,17 +1134,31 @@ async def request_book_access(
     json_data: dict = Body(...)
 ):
     request = RecipeAccessRequest(**json_data)
-    # only for a recipe of a menu the user belongs to: no probing of random recipes
-    mealPlan = _get_meal_plan_or_raise(request.mealPlanId, current_user.id, AccessLevel.READ)
-    dish = next((d for m in mealPlan.meals for d in m.dishes if d.recipeId == request.recipeId), None)
-    if dish is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipe not in this menu")
+    # only for a recipe the user was shown somewhere: no probing of random recipes
+    if request.fromRecipeId:
+        # an ingredient of a recipe the user can read is linked to it
+        sourceBook = getRecipeBook(request.fromRecipeId)
+        source = getRecipeById(request.fromRecipeId)
+        if not sourceBook or not isinstance(source, Recipe) or str(current_user.id) not in sourceBook.users:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipe not found")
+        if not any(i.recipeId == request.recipeId for i in source.recipeIngredients):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipe not linked to this one")
+        target = getRecipeById(request.recipeId)
+        recipeName = target.name if isinstance(target, Recipe) else ''
+    elif request.mealPlanId:
+        mealPlan = _get_meal_plan_or_raise(request.mealPlanId, current_user.id, AccessLevel.READ)
+        dish = next((d for m in mealPlan.meals for d in m.dishes if d.recipeId == request.recipeId), None)
+        if dish is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipe not in this menu")
+        recipeName = dish.recipeName
+    else:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="mealPlanId or fromRecipeId required")
     book = getRecipeBook(request.recipeId)
     if not book:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recipe not found")
     if str(current_user.id) in book.users:
         return {'status': 'already_member'}
-    if not addAccessRequest(str(book.id), str(current_user.id), current_user.name, dish.recipeName):
+    if not addAccessRequest(str(book.id), str(current_user.id), current_user.name, recipeName):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Server error")
     return {'status': 'sent'}
 

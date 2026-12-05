@@ -5,7 +5,7 @@ from typing import Annotated, Union
 from typing_extensions import Annotated
 from fastapi.param_functions import Form, Doc
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 from pydantic_mongo import AbstractRepository, ObjectIdField
 from bson import ObjectId
 from datetime import datetime
@@ -80,8 +80,16 @@ class Ingredient(BaseModel):
     bookIngredientId: str
     # no quantity ("salt", "pepper") is stored as 0, like the app does
     quantity: float = 0
-    unitOverride: str | None = None
-    densityOverride: float | None = None
+    # the app sends "unit" / "density": accepted too (they were dropped before)
+    unitOverride: str | None = Field(default=None, validation_alias=AliasChoices('unitOverride', 'unit'))
+    densityOverride: float | None = Field(default=None, validation_alias=AliasChoices('densityOverride', 'density'))
+    # recipe this ingredient is made with ("pâte brisée" -> its recipe), any book
+    recipeId: str | None = None
+
+    @field_validator('unitOverride', 'recipeId', mode='before')
+    @classmethod
+    def _empty_to_none(cls, value):
+        return None if value == '' else value
 
     @field_validator('quantity', mode='before')
     @classmethod
@@ -201,8 +209,12 @@ class AccessRequestRepository(AbstractRepository[AccessRequest]):
         collection_name = 'access_requests'
 
 class RecipeAccessRequest(BaseModel):
+    """Access to the book of [recipeId], asked from where the user saw it:
+    a dish of a menu they belong to, or an ingredient of a recipe they can
+    read that is linked to it."""
     recipeId: str
-    mealPlanId: str
+    mealPlanId: str | None = None
+    fromRecipeId: str | None = None
 
 class AnswerAccessRequest(BaseModel):
     requestId: str
