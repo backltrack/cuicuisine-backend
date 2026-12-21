@@ -127,6 +127,12 @@ class Comment(BaseModel):
     comment: str
     initials: str
 
+class IngredientSection(BaseModel):
+    """Category of a recipe's ingredients ("Sauce"): name and index of its
+    first ingredient in recipeIngredients (ingredients are not changed)."""
+    name: str = ''
+    start: int = 0
+
 class Recipe(BaseModel):
     id: ObjectIdField = None
     name: str
@@ -144,6 +150,7 @@ class Recipe(BaseModel):
     lastUpdate: datetime
     # no wine goes with this recipe: the app proposes none
     noWine: bool = False
+    ingredientSections: list[IngredientSection] = []
 
 class ShoppingSource(BaseModel):
     """Recipe an item quantity comes from."""
@@ -459,6 +466,7 @@ class UpdateRecipeRequest(BaseModel, RequestBase):
         steps: list[RecipeStep]|None = None,
         comments: list[Comment]|None = None
         noWine: bool|None = None
+        ingredientSections: list[IngredientSection]|None = None
         requestDate: str|None = None
 
 
