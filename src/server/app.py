@@ -49,7 +49,7 @@ REFRESH_TOKEN_EXPIRE_DAYS = 90  # GDPR / security: sessions expire after 90 days
 
 # Bump MINIMUM_APP_VERSION when shipping breaking API or model changes.
 # Bump API_VERSION on any breaking API change.
-MINIMUM_APP_VERSION = "1.1.0"  # 1.1.0: registration requires the email verification code
+MINIMUM_APP_VERSION = "1.2.0"  # 1.2.0: ingredient links and categories, wine and quantity of menu dishes (older apps erase them when saving); 1.1.0: registration requires the email verification code
 API_VERSION = 2
 
 # Lifespan: run migrations at startup using the recommended async context manager
