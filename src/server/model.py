@@ -127,6 +127,12 @@ class Comment(BaseModel):
     comment: str
     initials: str
 
+class IngredientSection(BaseModel):
+    """Category of a recipe's ingredients ("Sauce"): name and index of its
+    first ingredient in recipeIngredients (ingredients are not changed)."""
+    name: str = ''
+    start: int = 0
+
 class Recipe(BaseModel):
     id: ObjectIdField = None
     name: str
@@ -142,6 +148,9 @@ class Recipe(BaseModel):
     comments: list[Comment] = []
     creationDate: datetime
     lastUpdate: datetime
+    # no wine goes with this recipe: the app proposes none
+    noWine: bool = False
+    ingredientSections: list[IngredientSection] = []
 
 class ShoppingSource(BaseModel):
     """Recipe an item quantity comes from."""
@@ -174,6 +183,14 @@ class PlannedDish(BaseModel):
     recipeName: str  # copy: shown even to members without access to the recipe
     course: str = 'main'  # starter | main | dessert | other
     customCourse: str = ''
+    # wine chosen for the dish ('' = none): PLOC id in the chooser's cellar,
+    # label and color copied so that every member sees it
+    wineId: str = ''
+    wineLabel: str = ''
+    wineColor: str = ''
+    # quantity in the recipe's own unit ("2 tartes") when it is not counted in
+    # persons; 0 = the recipe's quantity
+    quantity: int = 0
 
 class PlannedMeal(BaseModel):
     id: str
@@ -448,6 +465,8 @@ class UpdateRecipeRequest(BaseModel, RequestBase):
         recipeIngredients: list[Ingredient]|None = None,
         steps: list[RecipeStep]|None = None,
         comments: list[Comment]|None = None
+        noWine: bool|None = None
+        ingredientSections: list[IngredientSection]|None = None
         requestDate: str|None = None
 
 
