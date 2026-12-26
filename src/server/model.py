@@ -199,6 +199,10 @@ class PlannedMeal(BaseModel):
     customLabel: str = ''
     guests: int = 2
     dishes: list[PlannedDish] = []
+    # diets of this meal on top of the menu's (vegetarian, no_peanut...) and
+    # custom excluded ingredients, as typed
+    diets: list[str] = []
+    excludedIngredients: list[str] = []
 
 class MealPlan(BaseModel):
     id: ObjectIdField = None
@@ -210,6 +214,10 @@ class MealPlan(BaseModel):
     access: dict[str, int] = {}
     meals: list[PlannedMeal] = []
     lastUpdate: datetime
+    # diets of the whole menu (vegetarian, no_peanut...) and custom excluded
+    # ingredients, as typed
+    diets: list[str] = []
+    excludedIngredients: list[str] = []
 
 class AccessRequest(BaseModel):
     """A user asks the owners of a book for read access (a recipe of a shared
@@ -373,6 +381,8 @@ class UpdateMealPlanRequest(BaseModel):
     name: str|None = None
     startDate: str|None = None
     endDate: str|None = None
+    diets: list[str]|None = None
+    excludedIngredients: list[str]|None = None
 
 class MealsUpsertRequest(BaseModel):
     planId: str
